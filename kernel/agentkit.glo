@@ -1,0 +1,514 @@
+~ tongue: bare
+~ kernel/agentkit.glo — the framework the in-OS agents stand on.
+~
+~ kernel/agents.glo is the society (who the agents are and what they do);
+~ this scroll is the society's furniture, with no opinions about the work:
+~
+~   registry    up to 8 named agents, each a choir voice, with a state
+~               (waiting / working) and counters (handled, sent)
+~   mailboxes   one ring of 16 messages per agent. A message is
+~               {from, kind, a, b}; by convention `a` is a task number.
+~               ak_recv sleeps (voice_yield) until something arrives,
+~               ak_send queues one and writes it in the journal
+~   journal     the last 64 messages that crossed the bus (`agents log`)
+~   tasks       a board of 16 tasks: goal, status, attempts, result, who
+~               holds it now, a plan of up to 4 steps and 256 bytes of text
+~   memory      a blackboard of 16 facts: key -> up to 10 words, with a hit
+~               count; the oldest fact is forgotten when it is full
+~
+~ Agent 0 is "you": the main program (voice 0). It has no mailbox; messages
+~ to it are only journalled. Everything lives in one heap block taken once.
+invoke "rt/choir"
+
+rite
+  let ak_ready be 0
+  let ak_agents be 0          ~ 8 x 32: name addr, name len, state, handled, sent, voice
+  let ak_count be 1           ~ agent 0 is you
+  let ak_boxes be 0           ~ 8 x 272: head, tail, (pad), 16 x 16-byte messages
+  let ak_journal be 0         ~ 64 x 32: seq, from, to, kind, a, b
+  let ak_sent be 0            ~ messages ever sent (also the journal's clock)
+  let ak_dropped be 0         ~ messages refused because a mailbox was full
+  let ak_tasks be 0           ~ 16 x 64 (see ak_task)
+  let ak_texts be 0           ~ 16 x 256
+  let ak_ntasks be 0          ~ tasks ever posted
+  let ak_mem be 0             ~ 16 x 64: used, key, n, hits, 10 words
+  let ak_mem_next be 0        ~ the slot the next new fact goes into
+  let ak_trace be 0           ~ 1: print every message as it is sent
+
+  ~ the message ak_recv just took (copy it before yielding again)
+  let ak_msg_from be 0
+  let ak_msg_kind be 0
+  let ak_msg_a be 0
+  let ak_msg_b be 0
+
+  ~ task states
+  let T_FREE be 0
+  let T_OPEN be 1
+  let T_DONE be 2
+  let T_FAILED be 3
+
+  incant ak_zero takes p, n
+    let i be 0
+    until i is n
+      inscribe p8 0 at (p add by i)
+      rise i
+    end
+  end
+
+  incant ak_init
+    if ak_ready is 1
+      void
+    end
+    let block be call heap_alloc with 32768
+    call ak_zero with block, 32768
+    set ak_agents to block
+    set ak_boxes to block add by 256
+    set ak_journal to block add by 2560
+    set ak_tasks to block add by 4608
+    set ak_texts to block add by 5632
+    set ak_mem to block add by 9728
+    inscribe (call text_addr with "you") at ak_agents
+    inscribe (call text_len with "you") at (ak_agents add by 4)
+    set ak_ready to 1
+  end
+
+  ~ ---- printing (no newline unless asked) --------------------------------
+
+  incant ak_puts takes addr, n
+    let i be 0
+    until i is n
+      call t_putc with (peek p8 (addr add by i))
+      rise i
+    end
+  end
+
+  ~ print a NUL- or newline-terminated line of text
+  incant ak_putline takes p
+    let c be peek p8 p
+    until c is 0 or c is 10
+      call t_putc with c
+      set p to p add by 1
+      set c to peek p8 p
+    end
+  end
+
+  ~ the number of decimal digits (and sign) ak_putn will print
+  incant ak_numwidth takes v
+    let w be 1
+    if v below 0
+      set w to 2
+      set v to 0 subtract by v
+    end
+    until v below 10
+      set v to call udiv with v, 10
+      rise w
+    end
+    echo w
+  end
+
+  incant ak_putn takes v
+    if v below 0
+      call t_putc with 45
+      set v to 0 subtract by v
+    end
+    let d be 1
+    until (call udiv with v, d) below 10
+      set d to d scale by 10
+    end
+    until d is 0
+      call t_putc with (48 add by (call umod with (call udiv with v, d), 10))
+      set d to call udiv with d, 10
+    end
+  end
+
+  incant ak_spaces takes n
+    until n below 1
+      call t_putc with 32
+      fall n
+    end
+  end
+
+  incant ak_nl
+    call t_putc with 10
+  end
+
+  ~ ---- the registry -------------------------------------------------------
+
+  incant ak_agent takes id
+    echo ak_agents add by (id scale by 32)
+  end
+
+  incant ak_name_len takes id
+    echo peek ((call ak_agent with id) add by 4)
+  end
+
+  incant ak_put_name takes id
+    let r be call ak_agent with id
+    call ak_puts with (peek r), (peek (r add by 4))
+  end
+
+  ~ the name padded to 10 columns, then a colon-free gap: "planner   "
+  incant ak_put_name_pad takes id, width
+    call ak_put_name with id
+    call ak_spaces with (width subtract by (call ak_name_len with id))
+  end
+
+  ~ register an agent and start its voice; returns its id
+  incant ak_spawn takes name_addr, name_len, entry
+    call ak_init
+    let id be ak_count
+    let r be call ak_agent with id
+    inscribe name_addr at r
+    inscribe name_len at (r add by 4)
+    inscribe 0 at (r add by 8)
+    inscribe (call voice_spawn with entry) at (r add by 20)
+    rise ak_count
+    echo id
+  end
+
+  incant ak_state takes id
+    echo peek ((call ak_agent with id) add by 8)
+  end
+
+  incant ak_bump takes id, field
+    let p be (call ak_agent with id) add by field
+    inscribe ((peek p) add by 1) at p
+  end
+
+  ~ ---- the task board -----------------------------------------------------
+  ~ task record, 64 bytes:
+  ~   +0 goal  +4 status  +8 attempts  +12 result  +16 holder  +20 stamp
+  ~   +24 recalled  +28 steps  +32..+63 four (op, value) pairs
+
+  incant ak_task takes t
+    echo ak_tasks add by ((call umod with t, 16) scale by 64)
+  end
+
+  incant ak_text takes t
+    echo ak_texts add by ((call umod with t, 16) scale by 256)
+  end
+
+  incant ak_get takes t, field
+    echo peek ((call ak_task with t) add by field)
+  end
+
+  incant ak_set takes t, field, v
+    inscribe v at ((call ak_task with t) add by field)
+  end
+
+  ~ post a new task (reusing the oldest slot); returns its number
+  incant ak_post takes goal
+    call ak_init
+    let t be ak_ntasks
+    rise ak_ntasks
+    call ak_zero with (call ak_task with t), 64
+    call ak_zero with (call ak_text with t), 256
+    call ak_set with t, 0, goal
+    call ak_set with t, 4, T_OPEN
+    echo t
+  end
+
+  ~ how many tasks are still open
+  incant ak_pending
+    let n be 0
+    let i be 0
+    until i is 16
+      if (peek (ak_tasks add by (i scale by 64) add by 4)) is T_OPEN
+        rise n
+      end
+      rise i
+    end
+    echo n
+  end
+
+  ~ ---- the bus ------------------------------------------------------------
+
+  incant ak_box takes id
+    echo ak_boxes add by (id scale by 272)
+  end
+
+  incant ak_kind_name takes k
+    if k is 1
+      call say with "GOAL"
+    end
+    if k is 2
+      call say with "PLAN"
+    end
+    if k is 3
+      call say with "CODE"
+    end
+    if k is 4
+      call say with "RESULT"
+    end
+    if k is 5
+      call say with "FAULT"
+    end
+    if k is 6
+      call say with "WRONG"
+    end
+    if k is 7
+      call say with "DONE"
+    end
+    if k is 8
+      call say with "RETRY"
+    end
+    if k is 9
+      call say with "GAVEUP"
+    end
+  end
+
+  incant ak_print_msg takes from, dest, kind, a, b
+    call ak_put_name_pad with from, 10
+    call say with "-> "
+    call ak_put_name_pad with dest, 10
+    call ak_kind_name with kind
+    call say with " #"
+    call ak_putn with a
+    if kind is 4 or kind is 6 or kind is 7
+      call say with " ("
+      call ak_putn with b
+      call say with ")"
+    end
+    call ak_nl
+  end
+
+  ~ queue a message; returns 1, or 0 if the mailbox is full (it is dropped)
+  incant ak_send takes from, dest, kind, a, b
+    ~ the journal keeps every message, delivered or not
+    let j be ak_journal add by ((call umod with ak_sent, 64) scale by 32)
+    inscribe ak_sent at j
+    inscribe from at (j add by 4)
+    inscribe dest at (j add by 8)
+    inscribe kind at (j add by 12)
+    inscribe a at (j add by 16)
+    inscribe b at (j add by 20)
+    rise ak_sent
+    call ak_bump with from, 16
+    if ak_trace is 1
+      call say with "    . "
+      call ak_print_msg with from, dest, kind, a, b
+    end
+    ~ whoever is sent a task now holds it
+    call ak_set with a, 16, dest
+    call ak_set with a, 20, ak_sent
+    if dest is 0
+      echo 1
+    end
+    let box be call ak_box with dest
+    let head be peek box
+    let tail be peek (box add by 4)
+    if (tail subtract by head) is 16
+      rise ak_dropped
+      echo 0
+    end
+    let m be box add by 16 add by ((call umod with tail, 16) scale by 16)
+    inscribe from at m
+    inscribe kind at (m add by 4)
+    inscribe a at (m add by 8)
+    inscribe b at (m add by 12)
+    inscribe (tail add by 1) at (box add by 4)
+    echo 1
+  end
+
+  ~ wait for the next message; returns its kind (details in ak_msg_*)
+  incant ak_recv takes me
+    let r be call ak_agent with me
+    let box be call ak_box with me
+    inscribe 0 at (r add by 8)
+    until (peek box) not (peek (box add by 4))
+      call voice_yield
+    end
+    let head be peek box
+    let m be box add by 16 add by ((call umod with head, 16) scale by 16)
+    set ak_msg_from to peek m
+    set ak_msg_kind to peek (m add by 4)
+    set ak_msg_a to peek (m add by 8)
+    set ak_msg_b to peek (m add by 12)
+    inscribe (head add by 1) at box
+    inscribe 1 at (r add by 8)
+    call ak_bump with me, 12
+    echo ak_msg_kind
+  end
+
+  ~ messages waiting for an agent
+  incant ak_queued takes id
+    let box be call ak_box with id
+    echo (peek (box add by 4)) subtract by (peek box)
+  end
+
+  ~ ---- memory (the blackboard) ---------------------------------------------
+  ~ entry, 64 bytes: +0 used, +4 key, +8 n, +12 hits, +16.. ten words
+
+  incant ak_fact takes i
+    echo ak_mem add by (i scale by 64)
+  end
+
+  incant ak_find takes key
+    let i be 0
+    until i is 16
+      let e be call ak_fact with i
+      if (peek e) is 1 and (peek (e add by 4)) is key
+        echo e
+      end
+      rise i
+    end
+    echo 0
+  end
+
+  ~ store n words from src under key (replacing an old fact with that key)
+  incant ak_remember takes key, src, n
+    call ak_init
+    let e be call ak_find with key
+    if e is 0
+      set e to call ak_fact with ak_mem_next
+      set ak_mem_next to call umod with (ak_mem_next add by 1), 16
+      inscribe 0 at (e add by 12)
+    end
+    inscribe 1 at e
+    inscribe key at (e add by 4)
+    inscribe n at (e add by 8)
+    let i be 0
+    until i is n
+      inscribe (peek (src add by (i scale by 4))) at (e add by 16 add by (i scale by 4))
+      rise i
+    end
+  end
+
+  ~ copy the fact for key into dst; returns how many words, or 0 if unknown
+  incant ak_recall takes key, dst
+    call ak_init
+    let e be call ak_find with key
+    if e is 0
+      echo 0
+    end
+    inscribe ((peek (e add by 12)) add by 1) at (e add by 12)
+    let n be peek (e add by 8)
+    let i be 0
+    until i is n
+      inscribe (peek (e add by 16 add by (i scale by 4))) at (dst add by (i scale by 4))
+      rise i
+    end
+    echo n
+  end
+
+  incant ak_forget_all
+    call ak_init
+    call ak_zero with ak_mem, 1024
+    set ak_mem_next to 0
+  end
+
+  incant ak_facts
+    let n be 0
+    let i be 0
+    until i is 16
+      if (peek (call ak_fact with i)) is 1
+        rise n
+      end
+      rise i
+    end
+    echo n
+  end
+
+  ~ ---- views ---------------------------------------------------------------
+
+  ~ `agents ps`: one line per agent
+  incant ak_ps
+    call ak_init
+    speak "  id name      state    inbox handled sent"
+    let id be 1
+    until id is ak_count
+      let r be call ak_agent with id
+      call say with "  "
+      call ak_putn with id
+      call ak_spaces with (3 subtract by (call ak_numwidth with id))
+      call ak_put_name_pad with id, 10
+      if (peek (r add by 8)) is 1
+        call say with "working  "
+      else
+        call say with "waiting  "
+      end
+      let q be call ak_queued with id
+      call ak_putn with q
+      call ak_spaces with (6 subtract by (call ak_numwidth with q))
+      call ak_putn with (peek (r add by 12))
+      call ak_spaces with (8 subtract by (call ak_numwidth with (peek (r add by 12))))
+      call ak_putn with (peek (r add by 16))
+      call ak_nl
+      rise id
+    end
+    call say with "  "
+    call ak_putn with ak_sent
+    call say with " messages sent, "
+    call ak_putn with ak_dropped
+    speak " dropped by full mailboxes"
+  end
+
+  ~ `agents log`: the last n messages, oldest first
+  incant ak_log takes n
+    call ak_init
+    if n above ak_sent
+      set n to ak_sent
+    end
+    if n above 64
+      set n to 64
+    end
+    if n is 0
+      speak "  (the bus has been quiet)"
+      void
+    end
+    let s be ak_sent subtract by n
+    until s is ak_sent
+      let j be ak_journal add by ((call umod with s, 64) scale by 32)
+      call say with "  "
+      call ak_putn with (peek j)
+      call ak_spaces with (5 subtract by (call ak_numwidth with (peek j)))
+      call ak_print_msg with (peek (j add by 4)), (peek (j add by 8)), (peek (j add by 12)), (peek (j add by 16)), (peek (j add by 20))
+      rise s
+    end
+  end
+
+  ~ `agents tasks`: the board
+  incant ak_board
+    call ak_init
+    if ak_ntasks is 0
+      speak "  (no tasks yet)"
+      void
+    end
+    speak "  task goal   status  tries result  last with"
+    let t be 0
+    if ak_ntasks above 16
+      set t to ak_ntasks subtract by 16
+    end
+    until t is ak_ntasks
+      call say with "  #"
+      call ak_putn with t
+      call ak_spaces with (4 subtract by (call ak_numwidth with t))
+      let g be call ak_get with t, 0
+      call ak_putn with g
+      call ak_spaces with (7 subtract by (call ak_numwidth with g))
+      let st be call ak_get with t, 4
+      if st is T_OPEN
+        call say with "open    "
+      end
+      if st is T_DONE
+        call say with "done    "
+      end
+      if st is T_FAILED
+        call say with "failed  "
+      end
+      let tries be call ak_get with t, 8
+      call ak_putn with tries
+      call ak_spaces with (6 subtract by (call ak_numwidth with tries))
+      if st is T_DONE
+        let res be call ak_get with t, 12
+        call ak_putn with res
+        call ak_spaces with (8 subtract by (call ak_numwidth with res))
+      else
+        call say with "-       "
+      end
+      call ak_put_name with (call ak_get with t, 16)
+      call ak_nl
+      rise t
+    end
+  end
+end

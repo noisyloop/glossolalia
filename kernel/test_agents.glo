@@ -1,10 +1,34 @@
 ~ tongue: bare
 ~ kernel/test_agents.glo — the in-OS agents, run without a keyboard.
+~ A calm day, a remembered goal, then a day with the gremlin loose; then the
+~ views. tools/test_agents.sh reads the transcript.
 invoke "console"
 invoke "agents"
 
+incant cmd_run
+  call agents_command with (call text_addr with ""), 0
+end
+
 call console_init
 call heap_init with 0x00400000, 0x04000000
-call agents_run
-speak "agents ok"
+call cmd_run
+call agents_command with (call text_addr with "goal 42"), 7
+call agents_command with (call text_addr with "goal 42"), 7
+call agents_command with (call text_addr with "chaos 60"), 8
+call agents_command with (call text_addr with "trace"), 5
+call agents_command with (call text_addr with "goal 7"), 6
+call agents_command with (call text_addr with "trace"), 5
+call cmd_run
+call cmd_run
+call agents_command with (call text_addr with "chaos 100"), 9
+call agents_command with (call text_addr with "goal 99"), 7
+call agents_command with (call text_addr with "chaos 0"), 7
+call agents_command with (call text_addr with "ps"), 2
+call agents_command with (call text_addr with "log 5"), 5
+call agents_command with (call text_addr with "tasks"), 5
+call agents_command with (call text_addr with "memory"), 6
+call agents_command with (call text_addr with "bogus"), 5
+if (call ak_pending) is 0
+  speak "agents ok"
+end
 depart 16

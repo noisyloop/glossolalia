@@ -26,10 +26,11 @@ ISO from [`releases/`](releases/) in QEMU, no network needed.
 
 ![the OS booting in QEMU: version, help, add 2 3, choir](docs/glossolalia-demo.gif)
 
-The `agents` command: three agents (coder, runner, checker) taking turns as
-cooperative voices. They are rule-based and deterministic, a small fixed set of
-behaviors rather than a learned model, so treat them as a demonstration of the
-loop, not intelligence.
+The `agents` command: seven agents (planner, coder, gremlin, runner, checker,
+fixer, watchdog) running as cooperative voices and talking through mailboxes.
+They are rule-based and deterministic, a small fixed set of behaviors rather
+than a learned model, so treat them as a demonstration of the loop, not
+intelligence. (The GIF below shows the older three-agent version.)
 
 ![the in-OS agents writing, running and checking programs](docs/glossolalia-agents.gif)
 
@@ -439,23 +440,54 @@ the bare tongue, compiled by a compiler written in Glossolalia (native since
 What changed in 0.3.0: the compiler compiles itself (stage 1 and stage 2 are
 byte-identical), so `make iso` needs only `bootstrap/glossc`, nasm and GRUB. Python is only the reference interpreter and the old test suite. Limit: pulses are 31-bit in the full tongue.
 
-### Agents inside the OS (v0.4.0)
+### Agents inside the OS
 
-No network, no model: three small rule-based agents live in the kernel
-(`kernel/agents.glo`) as choir voices, passing a baton with `voice_yield`:
+No network, no model: a small society of rule-based agents lives in the
+kernel. `kernel/agentkit.glo` is the framework, with no opinions about the work:
+
+| piece | what it is |
+|---|---|
+| registry | up to 8 named agents, each a choir voice, with a state and counters |
+| mailboxes | a 16-message ring per agent; `ak_recv` sleeps (yields) until mail arrives |
+| journal | the last 64 messages on the bus, for `agents log` and `agents trace` |
+| task board | 16 tasks: goal, status, tries, result, who holds it, a plan, 256 bytes of program text |
+| blackboard | 16 remembered facts (key -> up to 10 words) with hit counts |
+
+`kernel/agents.glo` is the society that uses it:
 
 | agent | job |
 |---|---|
-| `coder` | writes a one-line Glossolalia program into a shared buffer, e.g. `speak 7 scale by 3` |
-| `runner` | reads that text back with a tiny evaluator and prints the answer |
-| `checker` | works the answer out another way and says `ok` or `mismatch` |
+| `planner` | turns a goal number into a plan (`137 * 9 + 1`, `15 * 15 + 29`, `183 + 183`), or recalls one that worked before |
+| `coder` | writes the plan out as a real multi-line Glossolalia program |
+| `gremlin` | the wire to the runner; with `agents chaos N` it makes typos, changes digits, cuts lines or eats messages N% of the time |
+| `runner` | interprets the text (`let`, `add`, `subtract`, `scale`, `speak`, names a-z) and reports a result, or a fault with its line |
+| `checker` | recomputes the answer from the plan, compares it with the goal, and remembers plans that worked |
+| `fixer` | re-derives the program, finds the first differing line, repairs it and sends it again |
+| `watchdog` | notices when the bus is silent with work open (a lost message) and has the planner start over |
 
-Type `agents` at the prompt. They run six rounds (deterministic, seeded) and
-rest. `make test-agents` boots it headless and checks every round says `ok`.
+```
+GOAL -> planner -PLAN-> coder -CODE-> gremlin -CODE-> runner -RESULT-> checker -DONE-> you
+                                        ^                 |FAULT        |WRONG
+                                        +------ fixer <---+-------------+
+```
+
+Every task gets three tries and is then given up, never left hanging. At the
+prompt:
+
+```
+agents              a working day: six goals at once (the pipeline overlaps)
+agents goal <n>     one goal, 0-99999
+agents chaos <n>    let the gremlin loose n% of the time
+agents trace        print every message on the bus (again to stop)
+agents ps | log [n] | tasks | memory | forget | help
+```
+
+`make test-agents` boots it headless and checks a calm day, a recalled plan,
+repairs, a watchdog rescue, a goal given up under full chaos, and every view.
 
 These are not language models (a model cannot fit in this OS); they are the
-observe, act, check loop in its smallest form. Next steps, in order of effort:
-let the coder emit more of the language, put `glossc` itself inside the OS
-(a GRUB-module ramdisk, the stretch milestone) so agents compile what they
-write, and, outside the OS, an MCP tool that drives `bootstrap/glossc` for
-external AI agents.
+plan, act, check, repair loop in a small form. Next steps, in order of effort:
+put `glossc` itself inside the OS (a GRUB-module ramdisk, the stretch
+milestone) so the runner compiles what the coder writes instead of
+interpreting it, and, outside the OS, an MCP tool that drives
+`bootstrap/glossc` for external AI agents.
