@@ -176,7 +176,7 @@ rite
       void
     end
     if call line_is with (call text_addr with "version"), (call text_len with "version")
-      speak "glossolalia-os 0.4.0"
+      speak "glossolalia-os 0.5.0"
       void
     end
     if call line_is with (call text_addr with "agents"), (call text_len with "agents")
