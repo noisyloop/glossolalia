@@ -127,7 +127,7 @@ rite
       speak "  silence          stop the tone"
       speak "  version          the OS version"
       speak "  choir            run three cooperative voices"
-      speak "  agents           coder, runner and checker agents (offline)"
+      speak "  agents [help]    a society of agents: plan, write, run, check, repair"
       speak "  halt             stop the machine"
       void
     end
@@ -180,7 +180,7 @@ rite
       void
     end
     if call line_is with (call text_addr with "agents"), (call text_len with "agents")
-      call agents_run
+      call agents_command with (line_buf add by 6), (line_len subtract by 6)
       void
     end
     if call line_is with (call text_addr with "choir"), (call text_len with "choir")

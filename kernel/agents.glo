@@ -1,29 +1,217 @@
 ~ tongue: bare
-~ kernel/agents.glo — three rule-based agents living inside the OS, no network.
+~ kernel/agents.glo — a small society of rule-based agents living in the OS.
+~ No network, no model: deterministic programs that plan, write, run, check
+~ and repair Glossolalia on the machine, talking only through the message bus
+~ of kernel/agentkit.glo.
 ~
-~ Each agent is a choir voice (rt/choir.glo) running an observe -> act loop and
-~ passing a baton by `ag_state`:
+~   planner   turns a goal (a number) into a plan of up to four steps, or
+~             recalls a plan that worked before from the blackboard
+~   coder     writes the plan out as a real Glossolalia program
+~   gremlin   the wire between coder and runner. Usually it just carries
+~             the program; with `agents chaos N` it misbehaves N% of the
+~             time: a typo, a changed digit, a lost last line, or it eats
+~             the message whole
+~   runner    reads the text with a small interpreter (let, add, subtract,
+~             scale, speak; names a-z) and reports a result or a fault
+~   checker   works the answer out again from the plan, compares it with the
+~             goal, and remembers plans that worked
+~   fixer     re-derives the program from the plan, finds the first line
+~             that differs, repairs it, and sends it down the wire again
+~   watchdog  notices when the bus has gone quiet with work still open (a
+~             message was eaten) and asks the planner to start that task over
 ~
-~   coder    writes a one-line program into a shared buffer, e.g. "speak 7 scale by 3"
-~   runner   reads that text back with a tiny evaluator and prints the answer
-~   checker  works the answer out another way and says ok or mismatch
+~ Every task gets three tries; then it is given up, never left hanging.
 ~
-~ They take turns with voice_yield. Not an AI model: a small, deterministic
-~ society of programs that write, run and check Glossolalia on the machine.
-invoke "rt/choir"
+~   GOAL -> planner -PLAN-> coder -CODE-> gremlin -CODE-> runner -RESULT-> checker -DONE-> you
+~                                           ^                 |FAULT        |WRONG
+~                                           +------ fixer <---+-------------+
+invoke "agentkit"
 
 rite
-  let ag_buf be 0x003D0000
-  let ag_active be 0
-  let ag_state be 0
-  let ag_round be 0
-  let ag_rounds be 6
+  let ag_ready be 0
   let ag_seed be 7
-  let ag_a be 0
-  let ag_b be 0
-  let ag_op be 0
-  let ag_result be 0
-  let agents_ready be 0
+  let ag_gseed be 4242
+  let ag_chaos be 0
+  let ag_scratch be 0          ~ 256 bytes: the fixer's fresh copy
+  let ag_vars be 0             ~ 26 values + 26 "set" flags for the runner
+
+  ~ agent ids (in spawn order)
+  let A_PLANNER be 1
+  let A_CODER be 2
+  let A_GREMLIN be 3
+  let A_RUNNER be 4
+  let A_CHECKER be 5
+  let A_FIXER be 6
+  let A_WATCHDOG be 7
+
+  ~ message kinds (names in ak_kind_name)
+  let K_GOAL be 1
+  let K_PLAN be 2
+  let K_CODE be 3
+  let K_RESULT be 4
+  let K_FAULT be 5
+  let K_WRONG be 6
+  let K_DONE be 7
+  let K_RETRY be 8
+  let K_GAVEUP be 9
+
+  let ag_tries be 3
+
+  ~ counters for the summary
+  let ag_repairs be 0
+  let ag_rescues be 0
+  let ag_recalls be 0
+  let ag_mischief be 0
+
+  incant ag_rand takes n
+    set ag_seed to (ag_seed scale by 1103515245) add by 12345
+    echo call umod with (call shr with ag_seed, 16), n
+  end
+
+  incant ag_grand takes n
+    set ag_gseed to (ag_gseed scale by 1103515245) add by 12345
+    echo call umod with (call shr with ag_gseed, 16), n
+  end
+
+  ~ "planner: #3 " — every agent line starts this way
+  incant ag_hdr takes id, t
+    call ak_put_name with id
+    call say with ":"
+    call ak_spaces with (9 subtract by (call ak_name_len with id))
+    call say with "#"
+    call ak_putn with t
+    call say with " "
+  end
+
+  ~ ---- plans ----------------------------------------------------------------
+  ~ a plan is words: steps, then (op, value) pairs. op 0 let, 1 add,
+  ~ 2 subtract, 3 scale; value -1 means "x itself". It lives in the task
+  ~ record at +28, and is what the blackboard remembers.
+
+  incant ag_plan takes t
+    echo (call ak_task with t) add by 28
+  end
+
+  incant ag_apply takes x, op, v
+    if op is 0
+      echo v
+    end
+    if op is 1
+      echo x add by v
+    end
+    if op is 2
+      echo x subtract by v
+    end
+    echo x scale by v
+  end
+
+  incant ag_plan_eval takes p
+    let n be peek p
+    let x be 0
+    let i be 0
+    until i is n
+      let op be peek (p add by 4 add by (i scale by 8))
+      let v be peek (p add by 8 add by (i scale by 8))
+      if v is -1
+        set v to x
+      end
+      set x to call ag_apply with x, op, v
+      rise i
+    end
+    echo x
+  end
+
+  ~ "137 * 9 + 1"
+  incant ag_put_formula takes p
+    let n be peek p
+    let x be 0
+    let i be 0
+    until i is n
+      let op be peek (p add by 4 add by (i scale by 8))
+      let v be peek (p add by 8 add by (i scale by 8))
+      if v is -1
+        set v to x
+      end
+      if op is 1
+        call say with " + "
+      end
+      if op is 2
+        call say with " - "
+      end
+      if op is 3
+        call say with " * "
+      end
+      call ak_putn with v
+      set x to call ag_apply with x, op, v
+      rise i
+    end
+  end
+
+  incant ag_step takes p, i, op, v
+    inscribe op at (p add by 4 add by (i scale by 8))
+    inscribe v at (p add by 8 add by (i scale by 8))
+  end
+
+  ~ make a fresh plan for goal g into p
+  incant ag_make_plan takes p, g
+    let n be 0
+    if g below 2
+      call ag_step with p, 0, 0, g
+      inscribe 1 at p
+      void
+    end
+    let way be call ag_rand with 4
+    if way is 2 and (call umod with g, 2) is 1
+      set way to 0
+    end
+    if way is 3 and g below 4
+      set way to 0
+    end
+    if way is 2
+      ~ half, doubled
+      call ag_step with p, 0, 0, (call udiv with g, 2)
+      call ag_step with p, 1, 1, -1
+      inscribe 2 at p
+      void
+    end
+    if way is 3
+      ~ the largest square that fits, and the rest
+      let s be 1
+      until ((s add by 1) scale by (s add by 1)) above g
+        rise s
+      end
+      call ag_step with p, 0, 0, s
+      call ag_step with p, 1, 3, -1
+      set n to 2
+      if (g subtract by (s scale by s)) above 0
+        call ag_step with p, 2, 1, (g subtract by (s scale by s))
+        set n to 3
+      end
+      inscribe n at p
+      void
+    end
+    ~ way 0 and 1: by some a from 2 to 9, rounding down (then add) or up (then subtract)
+    let a be 2 add by (call ag_rand with 8)
+    let q be call udiv with g, a
+    let r be call umod with g, a
+    if way is 1 and r above 0
+      call ag_step with p, 0, 0, (q add by 1)
+      call ag_step with p, 1, 3, a
+      call ag_step with p, 2, 2, (a subtract by r)
+      inscribe 3 at p
+      void
+    end
+    call ag_step with p, 0, 0, q
+    call ag_step with p, 1, 3, a
+    set n to 2
+    if r above 0
+      call ag_step with p, 2, 1, r
+      set n to 3
+    end
+    inscribe n at p
+  end
+
+  ~ ---- programs (text) -------------------------------------------------------
 
   incant ag_put_text takes p, addr, n
     let i be 0
@@ -35,135 +223,852 @@ rite
   end
 
   incant ag_put_num takes p, v
-    if v above 9
-      inscribe p8 (48 add by (call udiv with v, 10)) at p
+    let d be 1
+    until (call udiv with v, d) below 10
+      set d to d scale by 10
+    end
+    until d is 0
+      inscribe p8 (48 add by (call umod with (call udiv with v, d), 10)) at p
       set p to p add by 1
+      set d to call udiv with d, 10
     end
-    inscribe p8 (48 add by (call umod with v, 10)) at p
-    echo p add by 1
+    echo p
   end
 
-  incant ag_print takes p
-    let c be peek p8 p
-    until c is 0
-      call t_putc with c
+  ~ write the plan as Glossolalia, one statement a line, NUL at the end
+  incant ag_render takes plan, dst
+    let p be dst
+    let n be peek plan
+    let i be 0
+    until i is n
+      let op be peek (plan add by 4 add by (i scale by 8))
+      let v be peek (plan add by 8 add by (i scale by 8))
+      if op is 0
+        set p to call ag_put_text with p, (call text_addr with "let x be "), 9
+      end
+      if op is 1
+        set p to call ag_put_text with p, (call text_addr with "add x by "), 9
+      end
+      if op is 2
+        set p to call ag_put_text with p, (call text_addr with "subtract x by "), 14
+      end
+      if op is 3
+        set p to call ag_put_text with p, (call text_addr with "scale x by "), 11
+      end
+      if v is -1
+        inscribe p8 120 at p
+        set p to p add by 1
+      else
+        set p to call ag_put_num with p, v
+      end
+      inscribe p8 10 at p
       set p to p add by 1
-      set c to peek p8 p
+      rise i
     end
-    call t_putc with 10
+    set p to call ag_put_text with p, (call text_addr with "speak x"), 7
+    inscribe p8 10 at p
+    inscribe p8 0 at (p add by 1)
   end
 
-  incant ag_compute takes a, b, op
-    if op is 0
-      echo a add by b
+  incant ag_show_text takes p
+    until (peek p8 p) is 0
+      call say with "           | "
+      call ak_putline with p
+      call ak_nl
+      until (peek p8 p) is 10 or (peek p8 p) is 0
+        set p to p add by 1
+      end
+      if (peek p8 p) is 10
+        set p to p add by 1
+      end
     end
-    if op is 1
-      echo a subtract by b
-    end
-    echo a scale by b
   end
 
-  ~ read a number from the text at p; leaves the next position in ag_end
+  ~ ---- the runner's interpreter -----------------------------------------------
+
+  let ag_err be 0
+  let ag_err_line be 0
+  let ag_err_at be 0
   let ag_end be 0
-  incant ag_read_num takes p
-    let v be 0
-    until (peek p8 p) above 47 and (peek p8 p) below 58
+
+  incant ag_lower takes c
+    echo c above 96 and c below 123
+  end
+
+  incant ag_digit takes c
+    echo c above 47 and c below 58
+  end
+
+  incant ag_skip takes p
+    until (peek p8 p) not 32
       set p to p add by 1
     end
-    until (peek p8 p) below 48 or (peek p8 p) above 57
-      set v to (v scale by 10) add by ((peek p8 p) subtract by 48)
-      set p to p add by 1
+    echo p
+  end
+
+  ~ is the word at p exactly this one (not just its start)?
+  incant ag_word_is takes p, addr, n
+    let i be 0
+    until i is n
+      if (peek p8 (p add by i)) not (peek p8 (addr add by i))
+        echo 0
+      end
+      rise i
     end
-    set ag_end to p
-    echo v
+    echo (call ag_lower with (peek p8 (p add by n))) is 0
+  end
+
+  incant ag_fail takes code, spot
+    if ag_err is 0
+      set ag_err to code
+      set ag_err_at to spot
+    end
+  end
+
+  ~ a single-letter name at p: its index 0-25, or -1
+  incant ag_name takes p
+    let c be peek p8 p
+    if (call ag_lower with c) and (call ag_lower with (peek p8 (p add by 1))) is 0
+      set ag_end to p add by 1
+      echo c subtract by 97
+    end
+    call ag_fail with 2, p
+    echo -1
+  end
+
+  ~ a number or a name that has been set
+  incant ag_operand takes p
+    if call ag_digit with (peek p8 p)
+      let v be 0
+      until (call ag_digit with (peek p8 p)) is 0
+        set v to (v scale by 10) add by ((peek p8 p) subtract by 48)
+        set p to p add by 1
+      end
+      set ag_end to p
+      echo v
+    end
+    if call ag_lower with (peek p8 p)
+      let k be call ag_name with p
+      if k is -1
+        echo 0
+      end
+      if (peek (ag_vars add by 104 add by (k scale by 4))) is 0
+        call ag_fail with 6, p
+        echo 0
+      end
+      echo peek (ag_vars add by (k scale by 4))
+    end
+    call ag_fail with 4, p
+    echo 0
+  end
+
+  ~ "be" or "by" at p
+  incant ag_expect takes p, addr
+    set p to call ag_skip with p
+    if call ag_word_is with p, addr, 2
+      echo call ag_skip with (p add by 2)
+    end
+    call ag_fail with 3, p
+    echo p
+  end
+
+  incant ag_setvar takes k, v
+    inscribe v at (ag_vars add by (k scale by 4))
+    inscribe 1 at (ag_vars add by 104 add by (k scale by 4))
+  end
+
+  ~ run the program at p; on trouble ag_err says what and ag_err_line where
+  incant ag_interpret takes p
+    set ag_err to 0
+    call ak_zero with ag_vars, 208
+    let line be 1
+    let spoke be 0
+    let out be 0
+    until (peek p8 p) is 0
+      set p to call ag_skip with p
+      let w be p
+      let did be 0
+      if call ag_word_is with w, (call text_addr with "let"), 3
+        let k be call ag_name with (call ag_skip with (w add by 3))
+        if ag_err is 0
+          let q be call ag_expect with ag_end, (call text_addr with "be")
+          let v be call ag_operand with q
+          if ag_err is 0
+            call ag_setvar with k, v
+          end
+        end
+        set did to 1
+      end
+      let op be 0
+      let skip be 0
+      if call ag_word_is with w, (call text_addr with "add"), 3
+        set op to 1
+        set skip to 3
+      end
+      if call ag_word_is with w, (call text_addr with "subtract"), 8
+        set op to 2
+        set skip to 8
+      end
+      if call ag_word_is with w, (call text_addr with "scale"), 5
+        set op to 3
+        set skip to 5
+      end
+      if op above 0
+        let k be call ag_name with (call ag_skip with (w add by skip))
+        if ag_err is 0
+          if (peek (ag_vars add by 104 add by (k scale by 4))) is 0
+            call ag_fail with 6, w add by skip add by 1
+          end
+        end
+        if ag_err is 0
+          let q be call ag_expect with ag_end, (call text_addr with "by")
+          let v be call ag_operand with q
+          if ag_err is 0
+            call ag_setvar with k, (call ag_apply with (peek (ag_vars add by (k scale by 4))), op, v)
+          end
+        end
+        set did to 1
+      end
+      if call ag_word_is with w, (call text_addr with "speak"), 5
+        let v be call ag_operand with (call ag_skip with (w add by 5))
+        if ag_err is 0
+          set out to v
+          set spoke to 1
+        end
+        set did to 1
+      end
+      if did is 0 and (peek p8 w) not 10 and (peek p8 w) not 0
+        call ag_fail with 1, w
+      end
+      if did is 1 and ag_err is 0
+        set p to call ag_skip with ag_end
+        if (peek p8 p) not 10 and (peek p8 p) not 0
+          call ag_fail with 5, p
+        end
+      end
+      if ag_err not 0
+        set ag_err_line to line
+        echo 0
+      end
+      until (peek p8 p) is 10 or (peek p8 p) is 0
+        set p to p add by 1
+      end
+      if (peek p8 p) is 10
+        set p to p add by 1
+        rise line
+      end
+    end
+    if spoke is 0
+      set ag_err to 7
+      set ag_err_line to line
+      set ag_err_at to 0
+    end
+    echo out
+  end
+
+  incant ag_put_err
+    if ag_err is 1
+      call say with "unknown word"
+    end
+    if ag_err is 2
+      call say with "expected a name"
+    end
+    if ag_err is 3
+      call say with "expected be or by"
+    end
+    if ag_err is 4
+      call say with "expected a number or a name"
+    end
+    if ag_err is 5
+      call say with "extra words"
+    end
+    if ag_err is 6
+      call say with "name never set"
+    end
+    if ag_err is 7
+      call say with "it never spoke"
+    end
+    if ag_err_at not 0
+      call say with " '"
+      let p be ag_err_at
+      until (peek p8 p) is 32 or (peek p8 p) is 10 or (peek p8 p) is 0
+        call t_putc with (peek p8 p)
+        set p to p add by 1
+      end
+      call say with "'"
+    end
+  end
+
+  ~ ---- the agents --------------------------------------------------------------
+
+  ~ giving up on a task: it is over, and you hear about it
+  incant ag_give_up takes me, t
+    call ak_set with t, 4, T_FAILED
+    call ag_hdr with me, t
+    call say with "giving up after "
+    call ak_putn with ag_tries
+    speak " tries"
+    call ak_send with me, 0, K_GAVEUP, t, 0
+  end
+
+  ~ one more try for task t; returns 0 if it has had them all
+  incant ag_try_again takes me, t
+    let n be (call ak_get with t, 8) add by 1
+    call ak_set with t, 8, n
+    if n above ag_tries
+      call ag_give_up with me, t
+      echo 0
+    end
+    echo 1
+  end
+
+  incant agent_planner
+    until 0
+      let kind be call ak_recv with A_PLANNER
+      let t be ak_msg_a
+      if (call ak_get with t, 4) is T_OPEN
+        let g be call ak_get with t, 0
+        call ag_hdr with A_PLANNER, t
+        call say with "goal "
+        call ak_putn with g
+        if (call ak_recall with g, (call ag_plan with t)) above 0
+          call ak_set with t, 24, 1
+          rise ag_recalls
+          call say with ": I remember this one ="
+        else
+          call ag_make_plan with (call ag_plan with t), g
+          call say with " ="
+        end
+        call say with " "
+        call ag_put_formula with (call ag_plan with t)
+        call ak_nl
+        call ak_send with A_PLANNER, A_CODER, K_PLAN, t, 0
+      end
+    end
   end
 
   incant agent_coder
     until 0
-      if ag_active is 1 and ag_state is 0
-        set ag_seed to ((ag_seed scale by 1103) add by 12345) modulate by 65536
-        set ag_a to (call umod with (call shr with ag_seed, 4), 9) add by 1
-        set ag_b to (call umod with (call shr with ag_seed, 7), 9) add by 1
-        set ag_op to call umod with (call shr with ag_seed, 11), 3
-        let p be call ag_put_text with ag_buf, (call text_addr with "speak "), (call text_len with "speak ")
-        set p to call ag_put_num with p, ag_a
-        if ag_op is 0
-          set p to call ag_put_text with p, (call text_addr with " add by "), (call text_len with " add by ")
-        end
-        if ag_op is 1
-          set p to call ag_put_text with p, (call text_addr with " subtract by "), (call text_len with " subtract by ")
-        end
-        if ag_op is 2
-          set p to call ag_put_text with p, (call text_addr with " scale by "), (call text_len with " scale by ")
-        end
-        set p to call ag_put_num with p, ag_b
-        inscribe p8 0 at p
-        call say with "coder:   "
-        call ag_print with ag_buf
-        set ag_state to 1
+      let kind be call ak_recv with A_CODER
+      let t be ak_msg_a
+      if (call ak_get with t, 4) is T_OPEN
+        call ag_render with (call ag_plan with t), (call ak_text with t)
+        call ag_hdr with A_CODER, t
+        speak "wrote"
+        call ag_show_text with (call ak_text with t)
+        call ak_send with A_CODER, A_GREMLIN, K_CODE, t, 0
       end
-      call voice_yield
     end
   end
 
-  ~ the evaluator: "speak <n> <add|subtract|scale> by <m>"
+  ~ the gremlin's tricks, on the text of task t
+  incant ag_typo takes p
+    ~ the second letter of some line becomes an 'o'
+    let lines be 0
+    let q be p
+    until (peek p8 q) is 0
+      if (peek p8 q) is 10
+        rise lines
+      end
+      set q to q add by 1
+    end
+    let k be call ag_grand with lines
+    set q to p
+    until k is 0
+      if (peek p8 q) is 10
+        fall k
+      end
+      set q to q add by 1
+    end
+    inscribe p8 111 at (q add by 1)
+  end
+
+  incant ag_bump_digit takes p
+    let n be 0
+    let q be p
+    until (peek p8 q) is 0
+      if call ag_digit with (peek p8 q)
+        rise n
+      end
+      set q to q add by 1
+    end
+    let k be call ag_grand with n
+    set q to p
+    until k is 0 and (call ag_digit with (peek p8 q))
+      if call ag_digit with (peek p8 q)
+        fall k
+      end
+      set q to q add by 1
+    end
+    let d be (peek p8 q) subtract by 48
+    set d to call umod with (d add by 1 add by (call ag_grand with 9)), 10
+    inscribe p8 (48 add by d) at q
+  end
+
+  incant ag_cut_last takes p
+    ~ find where the last line starts and end the text there
+    let last be p
+    let q be p
+    until (peek p8 q) is 0
+      if (peek p8 q) is 10 and (peek p8 (q add by 1)) not 0
+        set last to q add by 1
+      end
+      set q to q add by 1
+    end
+    inscribe p8 0 at last
+  end
+
+  incant agent_gremlin
+    until 0
+      let kind be call ak_recv with A_GREMLIN
+      let t be ak_msg_a
+      if (call ak_get with t, 4) is T_OPEN
+        let pass be 1
+        if (call ag_grand with 100) below ag_chaos
+          rise ag_mischief
+          let trick be call ag_grand with 4
+          let text be call ak_text with t
+          call ag_hdr with A_GREMLIN, t
+          if trick is 0
+            call ag_typo with text
+            speak "hee hee, a little typo"
+          end
+          if trick is 1
+            call ag_bump_digit with text
+            speak "hee hee, one digit is different now"
+          end
+          if trick is 2
+            call ag_cut_last with text
+            speak "hee hee, I nibbled off the last line"
+          end
+          if trick is 3
+            speak "*gulp* (the message is gone)"
+            set pass to 0
+          end
+        end
+        if pass is 1
+          call ak_send with A_GREMLIN, A_RUNNER, K_CODE, t, 0
+        end
+      end
+    end
+  end
+
   incant agent_runner
     until 0
-      if ag_active is 1 and ag_state is 1
-        let a be call ag_read_num with (ag_buf add by 5)
-        let q be ag_end
-        let word be peek p8 (q add by 1)
-        let op be 2
-        if word is 97
-          set op to 0
+      let kind be call ak_recv with A_RUNNER
+      let t be ak_msg_a
+      if (call ak_get with t, 4) is T_OPEN
+        let v be call ag_interpret with (call ak_text with t)
+        call ag_hdr with A_RUNNER, t
+        if ag_err is 0
+          call say with "ran it: "
+          call ak_putn with v
+          call ak_nl
+          call ak_send with A_RUNNER, A_CHECKER, K_RESULT, t, v
+        else
+          call say with "line "
+          call ak_putn with ag_err_line
+          call say with ": "
+          call ag_put_err
+          call ak_nl
+          call ak_send with A_RUNNER, A_FIXER, K_FAULT, t, ag_err_line
         end
-        if word is 115 and (peek p8 (q add by 2)) is 117
-          set op to 1
-        end
-        ~ skip to "by" and read the second number
-        let b be call ag_read_num with (q add by 3)
-        set ag_result to call ag_compute with a, b, op
-        call say with "runner:  "
-        speak ag_result
-        set ag_state to 2
       end
-      call voice_yield
     end
   end
 
   incant agent_checker
     until 0
-      if ag_active is 1 and ag_state is 2
-        call say with "checker: "
-        if ag_result is (call ag_compute with ag_a, ag_b, ag_op)
-          speak "ok"
+      let kind be call ak_recv with A_CHECKER
+      let t be ak_msg_a
+      let v be ak_msg_b
+      if (call ak_get with t, 4) is T_OPEN
+        let g be call ak_get with t, 0
+        let pv be call ag_plan_eval with (call ag_plan with t)
+        call ag_hdr with A_CHECKER, t
+        if v is g and pv is g
+          call say with "ok, "
+          call ak_putn with v
+          call ak_set with t, 12, v
+          call ak_set with t, 4, T_DONE
+          if (call ak_get with t, 24) is 0
+            call ak_remember with g, (call ag_plan with t), 9
+            call say with " (remembered)"
+          end
+          call ak_nl
+          call ak_send with A_CHECKER, 0, K_DONE, t, v
         else
-          speak "mismatch"
-        end
-        rise ag_round
-        set ag_state to 0
-        if ag_round is ag_rounds
-          set ag_active to 0
+          if pv not g
+            speak "the plan itself is wrong"
+            call ag_give_up with A_CHECKER, t
+          else
+            call say with "wanted "
+            call ak_putn with g
+            call say with ", got "
+            call ak_putn with v
+            call ak_nl
+            call ak_send with A_CHECKER, A_FIXER, K_WRONG, t, v
+          end
         end
       end
-      call voice_yield
     end
   end
 
-  ~ wake the agents (spawned once) and let them work until their rounds are done
-  incant agents_run
-    if agents_ready is 0
-      call voice_spawn with (call fn_addr with agent_coder)
-      call voice_spawn with (call fn_addr with agent_runner)
-      call voice_spawn with (call fn_addr with agent_checker)
-      set agents_ready to 1
+  ~ print one line of text (up to newline or NUL) in quotes, or "nothing"
+  incant ag_quote takes p
+    if (peek p8 p) is 0
+      call say with "nothing"
+      void
     end
-    set ag_round to 0
-    set ag_state to 0
-    set ag_active to 1
-    until ag_active is 0
+    call say with "'"
+    call ak_putline with p
+    call say with "'"
+  end
+
+  incant ag_next_line takes p
+    until (peek p8 p) is 10 or (peek p8 p) is 0
+      set p to p add by 1
+    end
+    if (peek p8 p) is 10
+      set p to p add by 1
+    end
+    echo p
+  end
+
+  ~ are the lines at a and b the same?
+  incant ag_same_line takes a, b
+    until (peek p8 a) is 10 or (peek p8 a) is 0
+      if (peek p8 a) not (peek p8 b)
+        echo 0
+      end
+      set a to a add by 1
+      set b to b add by 1
+    end
+    echo (peek p8 b) is 10 or (peek p8 b) is 0
+  end
+
+  incant agent_fixer
+    until 0
+      let kind be call ak_recv with A_FIXER
+      let t be ak_msg_a
+      if (call ak_get with t, 4) is T_OPEN
+        if call ag_try_again with A_FIXER, t
+          rise ag_repairs
+          let text be call ak_text with t
+          call ag_render with (call ag_plan with t), ag_scratch
+          ~ walk both copies a line at a time to the first difference
+          let a be text
+          let b be ag_scratch
+          let line be 1
+          until (peek p8 b) is 0 or (call ag_same_line with a, b) is 0
+            set a to call ag_next_line with a
+            set b to call ag_next_line with b
+            rise line
+          end
+          call ag_hdr with A_FIXER, t
+          if (peek p8 b) is 0 and (peek p8 a) is 0
+            speak "the text looks right to me; sending it again"
+          else
+            call say with "line "
+            call ak_putn with line
+            call say with ": "
+            call ag_quote with a
+            call say with " -> "
+            call ag_quote with b
+            call ak_nl
+          end
+          call ag_put_text with text, ag_scratch, 256
+          call ak_send with A_FIXER, A_GREMLIN, K_CODE, t, 0
+        end
+      end
+    end
+  end
+
+  ~ the only agent that never waits on its mailbox: it counts how long the
+  ~ bus has been silent, and if work is open but nobody has mail, it was lost
+  incant agent_watchdog
+    let seen be 0
+    let quiet be 0
+    until 0
+      inscribe 0 at ((call ak_agent with A_WATCHDOG) add by 8)
       call voice_yield
+      if ak_sent not seen
+        set seen to ak_sent
+        set quiet to 0
+      else
+        rise quiet
+      end
+      if quiet above 50 and (call ak_pending) above 0
+        let busy be 0
+        let id be 1
+        until id is ak_count
+          set busy to busy add by (call ak_queued with id)
+          rise id
+        end
+        if busy is 0
+          inscribe 1 at ((call ak_agent with A_WATCHDOG) add by 8)
+          let t be 0
+          if ak_ntasks above 16
+            set t to ak_ntasks subtract by 16
+          end
+          until t is ak_ntasks
+            if (call ak_get with t, 4) is T_OPEN
+              rise ag_rescues
+              call ag_hdr with A_WATCHDOG, t
+              call say with "went quiet at "
+              call ak_put_name with (call ak_get with t, 16)
+              speak "; asking the planner to start over"
+              if call ag_try_again with A_WATCHDOG, t
+                call ak_send with A_WATCHDOG, A_PLANNER, K_RETRY, t, 0
+              end
+            end
+            rise t
+          end
+        end
+        set quiet to 0
+      end
     end
+  end
+
+  ~ ---- the society --------------------------------------------------------------
+
+  incant agents_init
+    if ag_ready is 1
+      void
+    end
+    call ak_init
+    set ag_scratch to call heap_alloc with 256
+    set ag_vars to call heap_alloc with 208
+    call ak_spawn with (call text_addr with "planner"), 7, (call fn_addr with agent_planner)
+    call ak_spawn with (call text_addr with "coder"), 5, (call fn_addr with agent_coder)
+    call ak_spawn with (call text_addr with "gremlin"), 7, (call fn_addr with agent_gremlin)
+    call ak_spawn with (call text_addr with "runner"), 6, (call fn_addr with agent_runner)
+    call ak_spawn with (call text_addr with "checker"), 7, (call fn_addr with agent_checker)
+    call ak_spawn with (call text_addr with "fixer"), 5, (call fn_addr with agent_fixer)
+    call ak_spawn with (call text_addr with "watchdog"), 8, (call fn_addr with agent_watchdog)
+    set ag_ready to 1
+  end
+
+  ~ hand goals to the planner and keep yielding until every task is over
+  incant ag_wait
+    let spins be 0
+    until (call ak_pending) is 0
+      call voice_yield
+      rise spins
+      if spins above 2000000
+        speak "the agents are stuck (this is a bug)"
+        void
+      end
+    end
+  end
+
+  incant ag_summary takes first
+    let ok be 0
+    let bad be 0
+    let t be first
+    until t is ak_ntasks
+      if (call ak_get with t, 4) is T_DONE
+        rise ok
+      else
+        rise bad
+      end
+      rise t
+    end
+    call ak_putn with ok
+    call say with " done, "
+    call ak_putn with bad
+    call say with " given up; "
+    call ak_putn with ak_sent
+    call say with " messages so far, "
+    call ak_putn with ag_mischief
+    call say with " mischief, "
+    call ak_putn with ag_repairs
+    call say with " repairs, "
+    call ak_putn with ag_rescues
+    call say with " rescues, "
+    call ak_putn with ag_recalls
+    speak " recalled"
+  end
+
+  incant agents_goals takes first
+    call ag_wait
+    call ag_summary with first
     speak "the agents rest."
+  end
+
+  incant agents_goal takes g
+    call agents_init
+    let t be call ak_post with g
+    call ak_send with 0, A_PLANNER, K_GOAL, t, 0
+    call agents_goals with t
+  end
+
+  ~ a working day: six goals at once, so the pipeline overlaps
+  incant agents_run
+    call agents_init
+    let first be ak_ntasks
+    call say with "six goals:"
+    repeat 6
+      let g be 2 add by (call ag_rand with 400)
+      let t be call ak_post with g
+      call say with " "
+      call ak_putn with g
+      call ak_send with 0, A_PLANNER, K_GOAL, t, 0
+    end
+    call ak_nl
+    call agents_goals with first
+  end
+
+  incant agents_memory
+    call ak_init
+    if (call ak_facts) is 0
+      speak "  (the blackboard is empty)"
+      void
+    end
+    let i be 0
+    until i is 16
+      let e be call ak_fact with i
+      if (peek e) is 1
+        call say with "  goal "
+        call ak_putn with (peek (e add by 4))
+        call say with " = "
+        call ag_put_formula with (e add by 16)
+        call say with "   (recalled "
+        call ak_putn with (peek (e add by 12))
+        speak ")"
+      end
+      rise i
+    end
+  end
+
+  incant agents_help
+    speak "  agents             a working day: six goals at once"
+    speak "  agents goal <n>    one goal: plan, write, run and check a program for n"
+    speak "  agents chaos <n>   let the gremlin misbehave n% of the time (0-100)"
+    speak "  agents trace       show every message on the bus (again to stop)"
+    speak "  agents ps          the agents, their mailboxes and counters"
+    speak "  agents log [n]     the last n messages (default 16)"
+    speak "  agents tasks       the task board"
+    speak "  agents memory      plans that worked, on the blackboard"
+    speak "  agents forget      wipe the blackboard"
+  end
+
+  ~ ---- the command line: `agents ...` (addr, n = the rest of the line) -------
+
+  let ag_cmd be 0
+  let ag_cmd_n be 0
+
+  ~ does the rest of the line start with this word?
+  incant ag_sub takes p, addr, n
+    if (p add by n) above (ag_cmd add by ag_cmd_n)
+      echo 0
+    end
+    let i be 0
+    until i is n
+      if (peek p8 (p add by i)) not (peek p8 (addr add by i))
+        echo 0
+      end
+      rise i
+    end
+    if (p add by n) is (ag_cmd add by ag_cmd_n)
+      echo 1
+    end
+    echo (peek p8 (p add by n)) is 32
+  end
+
+  ~ a decimal number after p, or -1 if there is none
+  incant ag_arg takes p
+    let stop be ag_cmd add by ag_cmd_n
+    until p is stop or (peek p8 p) not 32
+      set p to p add by 1
+    end
+    if p is stop or (call ag_digit with (peek p8 p)) is 0
+      echo -1
+    end
+    let v be 0
+    until p is stop or (call ag_digit with (peek p8 p)) is 0
+      if v below 100000000
+        set v to (v scale by 10) add by ((peek p8 p) subtract by 48)
+      end
+      set p to p add by 1
+    end
+    echo v
+  end
+
+  incant agents_command takes addr, n
+    set ag_cmd to addr
+    set ag_cmd_n to n
+    let p be addr
+    let stop be addr add by n
+    until p is stop or (peek p8 p) not 32
+      set p to p add by 1
+    end
+    if p is stop
+      call agents_run
+      void
+    end
+    if call ag_sub with p, (call text_addr with "goal"), 4
+      let g be call ag_arg with (p add by 4)
+      if g is -1 or g above 99999
+        speak "  agents goal <n>, with n from 0 to 99999"
+        void
+      end
+      call agents_goal with g
+      void
+    end
+    if call ag_sub with p, (call text_addr with "chaos"), 5
+      let c be call ag_arg with (p add by 5)
+      if c is -1 or c above 100
+        call say with "  the gremlin misbehaves "
+        call ak_putn with ag_chaos
+        speak "% of the time (agents chaos <0-100> to change)"
+        void
+      end
+      set ag_chaos to c
+      call say with "  the gremlin will misbehave "
+      call ak_putn with c
+      speak "% of the time"
+      void
+    end
+    if call ag_sub with p, (call text_addr with "trace"), 5
+      set ak_trace to 1 subtract by ak_trace
+      if ak_trace is 1
+        speak "  tracing the bus"
+      else
+        speak "  no longer tracing"
+      end
+      void
+    end
+    if call ag_sub with p, (call text_addr with "ps"), 2
+      call agents_init
+      call ak_ps
+      void
+    end
+    if call ag_sub with p, (call text_addr with "log"), 3
+      let k be call ag_arg with (p add by 3)
+      if k is -1
+        set k to 16
+      end
+      call ak_log with k
+      void
+    end
+    if call ag_sub with p, (call text_addr with "tasks"), 5
+      call ak_board
+      void
+    end
+    if call ag_sub with p, (call text_addr with "memory"), 6
+      call agents_memory
+      void
+    end
+    if call ag_sub with p, (call text_addr with "forget"), 6
+      call ak_forget_all
+      speak "  the blackboard is clean"
+      void
+    end
+    if call ag_sub with p, (call text_addr with "help"), 4
+      call agents_help
+      void
+    end
+    speak "  unknown agents command (try agents help)"
   end
 end
