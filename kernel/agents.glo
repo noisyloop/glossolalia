@@ -879,7 +879,7 @@ rite
     call ak_putn with bad
     call say with " given up; "
     call ak_putn with ak_sent
-    call say with " messages so far, "
+    call say with " msgs, "
     call ak_putn with ag_mischief
     call say with " mischief, "
     call ak_putn with ag_repairs

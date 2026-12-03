@@ -30,9 +30,9 @@ The `agents` command: seven agents (planner, coder, gremlin, runner, checker,
 fixer, watchdog) running as cooperative voices and talking through mailboxes.
 They are rule-based and deterministic, a small fixed set of behaviors rather
 than a learned model, so treat them as a demonstration of the loop, not
-intelligence. (The GIF below shows the older three-agent version.)
+intelligence.
 
-![the in-OS agents writing, running and checking programs](docs/glossolalia-agents.gif)
+![the in-OS agents planning, writing, running, checking and repairing programs while the gremlin misbehaves](docs/glossolalia-agents.gif)
 
 ---
 
@@ -391,7 +391,7 @@ nasm -f bin -I ./ /tmp/h.asm -o /tmp/h && chmod +x /tmp/h && /tmp/h
 ### What you see when you boot it
 
 ```
-glossolalia-os
+glossolalia-os 0.5.0
 the machine listens.
 type help for commands.
 glo> help
@@ -404,20 +404,23 @@ commands:
   uptime           seconds since boot
   burn <hz> [ms]   sound a tone (until silence, or for ms)
   silence          stop the tone
+  version          the OS version
+  choir            run three cooperative voices
+  agents [help]    a society of agents: plan, write, run, check, repair
   halt             stop the machine
 ```
 
 The same text appears on the screen (VGA text mode) and on COM1.
 
-### Download the ISO (v0.4.0)
+### Download the ISO (v0.5.0)
 
-**[`releases/glossolalia-0.4.0.iso`](releases/glossolalia-0.4.0.iso)** (5 MB, i386, GRUB). Boot it offline:
+**[`releases/glossolalia-0.5.0.iso`](releases/glossolalia-0.5.0.iso)** (5 MB, i386, GRUB). Boot it offline:
 
 ```
-qemu-system-i386 -cdrom releases/glossolalia-0.4.0.iso -nic none
+qemu-system-i386 -cdrom releases/glossolalia-0.5.0.iso -nic none
 ```
 
-sha256 `c0507a3708440b84fa8c4a15eba8508b3e98046951d83617aaebefb9f33a297a`. Try `version`, `choir` and `agents` at the prompt.
+sha256 `edaa5dda34c4454d6ad8c91735912fc71beef502b0d7d5a7894a64155a4b26d1`. Try `version`, `choir`, `agents`, `agents chaos 50` and `agents help` at the prompt.
 
 
 ### Status
@@ -438,9 +441,10 @@ What works today: a bootable, offline, GRUB-loaded kernel written entirely in
 the bare tongue, compiled by a compiler written in Glossolalia (native since
 0.3.0), with interrupts, timer, keyboard, a REPL, sound and cooperative voices.
 What changed in 0.3.0: the compiler compiles itself (stage 1 and stage 2 are
-byte-identical), so `make iso` needs only `bootstrap/glossc`, nasm and GRUB. Python is only the reference interpreter and the old test suite. Limit: pulses are 31-bit in the full tongue.
+byte-identical), so `make iso` needs only `bootstrap/glossc`, nasm and GRUB. Python is only the reference interpreter and the old test suite.
+What changed in 0.5.0: the in-OS agents grew into a framework (`kernel/agentkit.glo`: registry, mailboxes, journal, task board, blackboard) and a society of seven agents that plan, write, run, check and repair programs, with a gremlin to make it interesting. Limit: pulses are 31-bit in the full tongue.
 
-### Agents inside the OS
+### Agents inside the OS (v0.5.0)
 
 No network, no model: a small society of rule-based agents lives in the
 kernel. `kernel/agentkit.glo` is the framework, with no opinions about the work:

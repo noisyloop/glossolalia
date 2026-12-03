@@ -11,7 +11,7 @@ out=$(timeout 90 qemu-system-i386 -cdrom build/test_agents.iso -nic none -m 128 
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot -serial stdio 2>&1 | tr -d '\r') || true
 echo "$out"
 fail() { echo "agents: FAIL ($1)"; exit 1; }
-echo "$out" | grep -q '^6 done, 0 given up; 36 messages' || fail "calm day"
+echo "$out" | grep -q '^6 done, 0 given up; 36 msgs' || fail "calm day"
 [ "$(echo "$out" | grep -c '^checker: .* ok, ')" -ge 20 ] || fail "checker oks"
 echo "$out" | grep -q 'I remember this one' || fail "recall"
 echo "$out" | grep -q '^    \. you       -> planner   GOAL' || fail "trace"
